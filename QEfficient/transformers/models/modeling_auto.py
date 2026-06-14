@@ -28,7 +28,10 @@ from transformers import (
 )
 
 import QEfficient
-from QEfficient.base.modeling_qeff import QEFFBaseModel
+# CHANGED: import apply_layer_removal to support remove_layers in from_pretrained
+# CHANGED: import apply_expert_merge to support merge_experts in from_pretrained
+# CHANGED: import apply_top_k_override to support top_k_experts in from_pretrained
+from QEfficient.base.modeling_qeff import QEFFBaseModel, apply_layer_removal, apply_expert_merge, apply_top_k_override, apply_moe_skip
 from QEfficient.base.onnx_transforms import FP16ClipTransform, SplitTensorsTransform
 from QEfficient.base.pytorch_transforms import SplitGateUpWeightsTransform
 from QEfficient.generation.cloud_infer import QAICInferenceSession
@@ -2889,6 +2892,26 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
         continuous_batching: bool = False,
         qaic_config: Optional[dict] = None,
         max_seq_len_cached: Optional[int] = None,
+        # CHANGED: added remove_layers — physically removes layers from the raw HF
+        # model BEFORE QEfficient transforms run, so layer_idx re-indexing is
+        # correctly baked into the ONNX graph by KVCacheTransform.
+        remove_layers: Optional[List[int]] = None,
+        # CHANGED: added merge_experts — merges least-important experts into their
+        # nearest surviving expert (by down_proj cosine similarity) and masks dead
+        # experts at the router, BEFORE QEfficient transforms run.
+        merge_experts: Optional[dict] = None,
+        # CHANGED: added top_k_experts — overrides the number of experts activated
+        # per token on every MoE layer, AFTER merge_experts so the merge hard-cap
+        # is computed with the original top_k, then top_k is narrowed here.
+        # Applied BEFORE QEfficient transforms so torch.topk(…, new_k) is baked
+        # into the exported ONNX graph.  Typical sweep: 5, 6, 7.
+        top_k_experts: Optional[int] = None,
+        # CHANGED: added skip_moe_layers — zeroes out the MoE/MLP sublayer on
+        # specified surviving layers (after remove_layers re-indexing) so the
+        # residual stream passes through unchanged (h = 0 + h = h).  Attention
+        # still runs and the KV cache slot is still allocated.  Applied AFTER
+        # top_k_experts so surviving layer indices are stable.
+        skip_moe_layers: Optional[List[int]] = None,
         *args,
         **kwargs,
     ):
@@ -2965,6 +2988,33 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                 continuous_batching=continuous_batching,
                 **kwargs,
             )
+
+        # CHANGED: apply expert merge FIRST so merge_config keys (layer indices)
+        # refer to the original HF model layer numbering — the same numbering used
+        # by gini/importance JSON files.  If layer removal ran first, surviving
+        # layers would be re-indexed and gini key "3" would hit the wrong layer.
+        if merge_experts:
+            apply_expert_merge(model, merge_experts)
+
+        # CHANGED: apply layer removal AFTER merge so re-indexing (0 … N-1) happens
+        # on already-merged weights.  KVCacheTransform captures layer_idx during
+        # cls(model, ...) below — the contiguous post-removal indices are what get
+        # baked into the ONNX graph.
+        if remove_layers:
+            apply_layer_removal(model, remove_layers)
+
+        # CHANGED: apply top-k override LAST — after merge (hard-cap uses original
+        # top_k) and after layer removal (only patches surviving layers).  Bakes
+        # torch.topk(…, new_k) into the ONNX graph via QEfficient transforms below.
+        if top_k_experts is not None:
+            apply_top_k_override(model, top_k_experts)
+
+        # CHANGED: apply moe skip AFTER top_k_experts — uses surviving layer indices
+        # (after remove_layers re-indexing).  Zeroes mlp.forward so the residual
+        # stream passes through unchanged; attention and KV cache are unaffected.
+        if skip_moe_layers:
+            apply_moe_skip(model, skip_moe_layers)
+
         return cls(
             model,
             continuous_batching=continuous_batching,
