@@ -110,19 +110,6 @@ def apply_layer_removal(hf_model, layers_to_remove):
     # Update config so KV cache is allocated for the correct number of layers
     hf_model.config.num_hidden_layers = len(kept_layers)
 
-    # Update config.layer_types for mixed-attention models (e.g. GPT-OSS-20B
-    # alternates sliding_attention / full_attention).  Without this the list
-    # stays at the original length and later layers get the wrong KV dim name.
-    if hasattr(hf_model.config, "layer_types") and hf_model.config.layer_types:
-        hf_model.config.layer_types = [
-            lt for i, lt in enumerate(hf_model.config.layer_types)
-            if i not in layers_to_remove_set
-        ]
-
-    # Clear legacy skip_layers bypass — no longer needed after physical removal
-    if hasattr(hf_model.config, "skip_layers"):
-        hf_model.config.skip_layers = []
-
     logger.info(
         f"[apply_layer_removal] Removed {original_n - len(kept_layers)} layers: "
         f"{sorted(layers_to_remove_set)} → {len(kept_layers)}/{original_n} remain"
@@ -243,11 +230,7 @@ def apply_moe_skip(hf_model, layers_to_skip):
 
 
 def _em_resolve_router(mlp):
-    # Qwen3 uses mlp.gate; GPT-OSS / Mixtral uses mlp.router
-    router = getattr(mlp, 'gate', None)
-    if router is None:
-        router = getattr(mlp, 'router', None)
-    return router
+    return getattr(mlp, 'gate', None)
 
 
 def _em_expert_vec_qwen3(experts, expert_id):
@@ -258,12 +241,7 @@ def _em_expert_vec_qwen3(experts, expert_id):
     return experts[expert_id].down_proj.weight.float().flatten()
 
 
-def _em_expert_vec_gptoss(experts, expert_id):
-    # GPT-OSS: experts is nn.ModuleList; each expert has .w2 (down projection)
-    return experts[expert_id].w2.weight.float().flatten()
-
-
-def apply_expert_merge(hf_model, merge_config, arch='qwen3', model_top_k=8):
+def apply_expert_merge(hf_model, merge_config, model_top_k=8):
     """
     Merge least-important experts into their nearest surviving expert by down_proj
     cosine similarity, then mask dead experts at the router so they are never selected.
@@ -278,14 +256,11 @@ def apply_expert_merge(hf_model, merge_config, arch='qwen3', model_top_k=8):
                       e.g. {3: [10, 55], 14: [99, 3]}
                       The list should be ordered least-important first; at most
                       (num_experts - model_top_k) experts will be merged per layer.
-        arch:         'qwen3' (batched gate_up_proj / down_proj tensors) or
-                      'gptoss' (per-module w1 / w2 / w3 nn.Linear weights).
         model_top_k:  Router top-k for this model.  Hard cap: cannot merge more than
                       num_experts - model_top_k experts per layer (at least top_k
                       experts must remain alive for routing).
     """
-    # Pick the right expert-vector extractor for cosine-sim comparison
-    _expert_vec = _em_expert_vec_gptoss if arch == 'gptoss' else _em_expert_vec_qwen3
+    _expert_vec = _em_expert_vec_qwen3
     total_merged = 0
 
     for layer_idx, layer in enumerate(hf_model.model.layers):
@@ -330,30 +305,18 @@ def apply_expert_merge(hf_model, merge_config, arch='qwen3', model_top_k=8):
         # Step 2: average the dead experts' weights into the survivor in-place.
         # e.g. if survivor 5 absorbs dead experts 10 and 55:
         #   new_weight_5 = (w5 + w10 + w55) / 3
-        if arch == 'gptoss':
-            # GPT-OSS: per-module nn.Linear weights (.w1 / .w2 / .w3)
-            for best_sid, assigned_dead in survivor_to_dead.items():
-                for param_name in ('w1', 'w2', 'w3'):
-                    survivor_param = getattr(experts[best_sid], param_name).weight
-                    with torch.no_grad():
-                        merged = survivor_param.data.clone().float()
-                        for did in assigned_dead:
-                            merged.add_(getattr(experts[did], param_name).weight.data.float())
-                        merged.div_(1 + len(assigned_dead))
-                        survivor_param.data.copy_(merged.to(survivor_param.dtype))
-        else:
-            # Qwen3 raw HF model: experts is nn.ModuleList; each expert has
-            # .gate_proj, .up_proj, .down_proj as individual nn.Linear modules.
-            # (The batched tensor layout only exists after QEfficient transforms.)
-            for best_sid, assigned_dead in survivor_to_dead.items():
-                for param_name in ('gate_proj', 'up_proj', 'down_proj'):
-                    survivor_param = getattr(experts[best_sid], param_name).weight
-                    with torch.no_grad():
-                        merged = survivor_param.data.clone().float()
-                        for did in assigned_dead:
-                            merged.add_(getattr(experts[did], param_name).weight.data.float())
-                        merged.div_(1 + len(assigned_dead))
-                        survivor_param.data.copy_(merged.to(survivor_param.dtype))
+        # Qwen3 raw HF model: experts is nn.ModuleList; each expert has
+        # .gate_proj, .up_proj, .down_proj as individual nn.Linear modules.
+        # (The batched tensor layout only exists after QEfficient transforms.)
+        for best_sid, assigned_dead in survivor_to_dead.items():
+            for param_name in ('gate_proj', 'up_proj', 'down_proj'):
+                survivor_param = getattr(experts[best_sid], param_name).weight
+                with torch.no_grad():
+                    merged = survivor_param.data.clone().float()
+                    for did in assigned_dead:
+                        merged.add_(getattr(experts[did], param_name).weight.data.float())
+                    merged.div_(1 + len(assigned_dead))
+                    survivor_param.data.copy_(merged.to(survivor_param.dtype))
 
         # Step 3: no router suppression — weight averaging in Step 2 is sufficient.
         # Dead experts' weights are absorbed into their nearest surviving expert.

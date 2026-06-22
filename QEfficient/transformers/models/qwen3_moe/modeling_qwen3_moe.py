@@ -5,7 +5,8 @@
 #
 # -----------------------------------------------------------------------------
 
-from typing import List, Optional, Tuple, Type
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple, Type
 
 import torch
 import torch.nn.functional as F
@@ -35,6 +36,36 @@ from QEfficient.blocking.attention_blocking import (
 from QEfficient.transformers.cache_utils import QEffDynamicCache
 from QEfficient.transformers.modeling_attn_mask_utils import _create_causal_mask
 from QEfficient.utils.constants import MIN_MASKED_ATTENTION_VALUE
+
+
+@dataclass
+class Qwen3MoePruningConfig:
+    remove_layers: Optional[List[int]] = None
+    merge_experts: Optional[Dict[int, List[int]]] = None
+    top_k_experts: Optional[int] = None
+    skip_moe_layers: Optional[List[int]] = None
+
+    def __post_init__(self):
+        if self.top_k_experts is not None and self.top_k_experts < 1:
+            raise ValueError(f"top_k_experts must be >= 1, got {self.top_k_experts}")
+
+
+def apply_qwen3_moe_pruning(hf_model, config: "Qwen3MoePruningConfig"):
+    from QEfficient.base.modeling_qeff import (
+        apply_expert_merge,
+        apply_layer_removal,
+        apply_moe_skip,
+        apply_top_k_override,
+    )
+    if config.merge_experts:
+        apply_expert_merge(hf_model, config.merge_experts)
+    if config.remove_layers:
+        apply_layer_removal(hf_model, config.remove_layers)
+    if config.skip_moe_layers:
+        apply_moe_skip(hf_model, config.skip_moe_layers)
+    if config.top_k_experts is not None:
+        apply_top_k_override(hf_model, config.top_k_experts)
+    return hf_model
 
 
 class QEffQwen3MoeRotaryEmbedding(Qwen3MoeRotaryEmbedding):
@@ -435,3 +466,6 @@ class QEffQwen3MoeForCausalLM(Qwen3MoeForCausalLM):
             attentions=outputs.attentions,
             router_logits=outputs.router_logits,
         )
+
+
+Qwen3MoeForCausalLM.apply_moe_pruning = staticmethod(apply_qwen3_moe_pruning)

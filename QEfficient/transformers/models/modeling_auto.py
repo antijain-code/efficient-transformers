@@ -32,6 +32,7 @@ import QEfficient
 # CHANGED: import apply_expert_merge to support merge_experts in from_pretrained
 # CHANGED: import apply_top_k_override to support top_k_experts in from_pretrained
 from QEfficient.base.modeling_qeff import QEFFBaseModel, apply_layer_removal, apply_expert_merge, apply_top_k_override, apply_moe_skip
+from QEfficient.transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoePruningConfig
 from QEfficient.base.onnx_transforms import FP16ClipTransform, SplitTensorsTransform
 from QEfficient.base.pytorch_transforms import SplitGateUpWeightsTransform
 from QEfficient.generation.cloud_infer import QAICInferenceSession
@@ -2989,31 +2990,28 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
                 **kwargs,
             )
 
-        # CHANGED: apply expert merge FIRST so merge_config keys (layer indices)
-        # refer to the original HF model layer numbering — the same numbering used
-        # by gini/importance JSON files.  If layer removal ran first, surviving
-        # layers would be re-indexed and gini key "3" would hit the wrong layer.
-        if merge_experts:
-            apply_expert_merge(model, merge_experts)
-
-        # CHANGED: apply layer removal AFTER merge so re-indexing (0 … N-1) happens
-        # on already-merged weights.  KVCacheTransform captures layer_idx during
-        # cls(model, ...) below — the contiguous post-removal indices are what get
-        # baked into the ONNX graph.
-        if remove_layers:
-            apply_layer_removal(model, remove_layers)
-
-        # CHANGED: apply top-k override LAST — after merge (hard-cap uses original
-        # top_k) and after layer removal (only patches surviving layers).  Bakes
-        # torch.topk(…, new_k) into the ONNX graph via QEfficient transforms below.
-        if top_k_experts is not None:
-            apply_top_k_override(model, top_k_experts)
-
-        # CHANGED: apply moe skip AFTER top_k_experts — uses surviving layer indices
-        # (after remove_layers re-indexing).  Zeroes mlp.forward so the residual
-        # stream passes through unchanged; attention and KV cache are unaffected.
-        if skip_moe_layers:
-            apply_moe_skip(model, skip_moe_layers)
+        # Dispatch to model-specific pruning if available (e.g. Qwen3MoE),
+        # otherwise fall back to generic apply_* helpers for other models.
+        if any(x is not None for x in (merge_experts, remove_layers, top_k_experts, skip_moe_layers)):
+            if hasattr(model.__class__, "apply_moe_pruning"):
+                model.__class__.apply_moe_pruning(
+                    model,
+                    Qwen3MoePruningConfig(
+                        merge_experts=merge_experts,
+                        remove_layers=remove_layers,
+                        skip_moe_layers=skip_moe_layers,
+                        top_k_experts=top_k_experts,
+                    ),
+                )
+            else:
+                if merge_experts:
+                    apply_expert_merge(model, merge_experts)
+                if remove_layers:
+                    apply_layer_removal(model, remove_layers)
+                if skip_moe_layers:
+                    apply_moe_skip(model, skip_moe_layers)
+                if top_k_experts is not None:
+                    apply_top_k_override(model, top_k_experts)
 
         return cls(
             model,
