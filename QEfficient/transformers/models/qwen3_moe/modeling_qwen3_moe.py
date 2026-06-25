@@ -50,21 +50,21 @@ class Qwen3MoePruningConfig:
             raise ValueError(f"top_k_experts must be >= 1, got {self.top_k_experts}")
 
 
-def apply_qwen3_moe_pruning(hf_model, config: "Qwen3MoePruningConfig"):
+def apply_qwen3_moe_pruning(hf_model, merge_experts=None, remove_layers=None, skip_moe_layers=None, top_k_experts=None):
     from QEfficient.base.modeling_qeff import (
         apply_expert_merge,
         apply_layer_removal,
         apply_moe_skip,
         apply_top_k_override,
     )
-    if config.merge_experts:
-        apply_expert_merge(hf_model, config.merge_experts)
-    if config.remove_layers:
-        apply_layer_removal(hf_model, config.remove_layers)
-    if config.skip_moe_layers:
-        apply_moe_skip(hf_model, config.skip_moe_layers)
-    if config.top_k_experts is not None:
-        apply_top_k_override(hf_model, config.top_k_experts)
+    if merge_experts:
+        apply_expert_merge(hf_model, merge_experts)
+    if remove_layers:
+        apply_layer_removal(hf_model, remove_layers)
+    if skip_moe_layers:
+        apply_moe_skip(hf_model, skip_moe_layers)
+    if top_k_experts is not None:
+        apply_top_k_override(hf_model, top_k_experts)
     return hf_model
 
 
