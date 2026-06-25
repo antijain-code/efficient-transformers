@@ -28,11 +28,7 @@ from transformers import (
 )
 
 import QEfficient
-# CHANGED: import apply_layer_removal to support remove_layers in from_pretrained
-# CHANGED: import apply_expert_merge to support merge_experts in from_pretrained
-# CHANGED: import apply_top_k_override to support top_k_experts in from_pretrained
 from QEfficient.base.modeling_qeff import QEFFBaseModel, apply_layer_removal, apply_expert_merge, apply_top_k_override, apply_moe_skip
-from QEfficient.transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoePruningConfig
 from QEfficient.base.onnx_transforms import FP16ClipTransform, SplitTensorsTransform
 from QEfficient.base.pytorch_transforms import SplitGateUpWeightsTransform
 from QEfficient.generation.cloud_infer import QAICInferenceSession
@@ -2996,12 +2992,10 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             if hasattr(model.__class__, "apply_moe_pruning"):
                 model.__class__.apply_moe_pruning(
                     model,
-                    Qwen3MoePruningConfig(
-                        merge_experts=merge_experts,
-                        remove_layers=remove_layers,
-                        skip_moe_layers=skip_moe_layers,
-                        top_k_experts=top_k_experts,
-                    ),
+                    merge_experts=merge_experts,
+                    remove_layers=remove_layers,
+                    skip_moe_layers=skip_moe_layers,
+                    top_k_experts=top_k_experts,
                 )
             else:
                 if merge_experts:

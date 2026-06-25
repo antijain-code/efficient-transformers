@@ -5,12 +5,15 @@
 #
 # -----------------------------------------------------------------------------
 
+import logging
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple, Type
 
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+logger = logging.getLogger(__name__)
 from transformers.modeling_outputs import (
     MoeCausalLMOutputWithPast,
     MoeModelOutputWithPast,
@@ -50,13 +53,149 @@ class Qwen3MoePruningConfig:
             raise ValueError(f"top_k_experts must be >= 1, got {self.top_k_experts}")
 
 
+def apply_layer_removal(hf_model, layers_to_remove):
+    if not layers_to_remove:
+        return hf_model
+    layers_to_remove_set = set(layers_to_remove)
+    try:
+        transformer = hf_model.model
+        layers = transformer.layers
+    except AttributeError as exc:
+        raise AttributeError(
+            f"Cannot navigate to transformer layers. Expected hf_model.model.layers but got: {exc}."
+        ) from exc
+    original_n = len(layers)
+    invalid = [i for i in layers_to_remove_set if i < 0 or i >= original_n]
+    if invalid:
+        raise ValueError(f"Layer indices {invalid} are out of range [0, {original_n - 1}].")
+    kept_layers = [layer for i, layer in enumerate(layers) if i not in layers_to_remove_set]
+    transformer.layers = torch.nn.ModuleList(kept_layers)
+    for new_idx, layer in enumerate(kept_layers):
+        for attr in ("self_attn", "attention"):
+            attn = getattr(layer, attr, None)
+            if attn is not None and hasattr(attn, "layer_idx"):
+                attn.layer_idx = new_idx
+        if hasattr(layer, "layer_idx"):
+            layer.layer_idx = new_idx
+    hf_model.config.num_hidden_layers = len(kept_layers)
+    logger.info(f"[apply_layer_removal] Removed {original_n - len(kept_layers)} layers: {sorted(layers_to_remove_set)} → {len(kept_layers)}/{original_n} remain")
+    return hf_model
+
+
+class _ZeroMLP(torch.nn.Module):
+    def __init__(self, original_mlp, hidden_size):
+        super().__init__()
+        dummy = torch.zeros(1, 1, hidden_size)
+        with torch.no_grad():
+            out = original_mlp(dummy)
+        returns_tuple = isinstance(out, tuple)
+        object.__setattr__(self, '_returns_tuple', returns_tuple)
+        if returns_tuple:
+            object.__setattr__(self, '_tail_static', [(t.shape[1:], t.dtype) for t in out[1:]])
+
+    def forward(self, hidden_states, *args, **kwargs):
+        zeros = torch.zeros_like(hidden_states)
+        if not self._returns_tuple:
+            return zeros
+        flat = zeros.reshape(-1, zeros.shape[-1])
+        tail = tuple(flat[..., :static_shape[0]].to(dtype) for static_shape, dtype in self._tail_static)
+        return (zeros,) + tail
+
+
+def apply_moe_skip(hf_model, layers_to_skip):
+    if not layers_to_skip:
+        return hf_model
+    try:
+        transformer = hf_model.model
+        layers = transformer.layers
+    except AttributeError as exc:
+        raise AttributeError(
+            f"Cannot navigate to transformer layers. Expected hf_model.model.layers but got: {exc}."
+        ) from exc
+    n_layers = len(layers)
+    invalid = [i for i in layers_to_skip if i < 0 or i >= n_layers]
+    if invalid:
+        raise ValueError(f"Layer indices {invalid} are out of range [0, {n_layers - 1}].")
+    hidden_size = hf_model.config.hidden_size
+    for i in layers_to_skip:
+        layers[i].mlp = _ZeroMLP(layers[i].mlp, hidden_size)
+        print(f"  [skip-moe] Layer {i}: MoE sublayer zeroed (attention runs normally)")
+    return hf_model
+
+
+def _em_expert_vec_qwen3(experts, expert_id):
+    return experts[expert_id].down_proj.weight.float().flatten()
+
+
+def apply_expert_merge(hf_model, merge_config, model_top_k=8):
+    total_merged = 0
+    for layer_idx, layer in enumerate(hf_model.model.layers):
+        mlp = getattr(layer, 'mlp', None)
+        if mlp is None:
+            continue
+        experts = getattr(mlp, 'experts', None)
+        router = getattr(mlp, 'gate', None)
+        if experts is None or router is None:
+            continue
+        if layer_idx not in merge_config:
+            continue
+        num_experts = len(experts)
+        top_k = getattr(mlp, 'top_k', model_top_k)
+        hard_cap = num_experts - top_k
+        requested_dead = [int(e) for e in merge_config[layer_idx]]
+        dead_ids = requested_dead[:min(hard_cap, len(requested_dead))]
+        surviving_ids = [i for i in range(num_experts) if i not in set(dead_ids)]
+        if not dead_ids or not surviving_ids:
+            continue
+        surviving_vecs = {sid: _em_expert_vec_qwen3(experts, sid) for sid in surviving_ids}
+        survivor_to_dead = {}
+        for dead_id in dead_ids:
+            dead_vec = _em_expert_vec_qwen3(experts, dead_id)
+            best_sid = max(
+                surviving_vecs,
+                key=lambda sid: F.cosine_similarity(dead_vec.unsqueeze(0), surviving_vecs[sid].unsqueeze(0)).item(),
+            )
+            survivor_to_dead.setdefault(best_sid, []).append(dead_id)
+        for best_sid, assigned_dead in survivor_to_dead.items():
+            for param_name in ('gate_proj', 'up_proj', 'down_proj'):
+                survivor_param = getattr(experts[best_sid], param_name).weight
+                with torch.no_grad():
+                    merged = survivor_param.data.clone().float()
+                    for did in assigned_dead:
+                        merged.add_(getattr(experts[did], param_name).weight.data.float())
+                    merged.div_(1 + len(assigned_dead))
+                    survivor_param.data.copy_(merged.to(survivor_param.dtype))
+        total_merged += len(dead_ids)
+    logger.info(f"[apply_expert_merge] Merged {total_merged} experts across layers {sorted(merge_config.keys())}")
+    return hf_model
+
+
+def apply_top_k_override(hf_model, new_top_k: int):
+    if new_top_k < 1:
+        raise ValueError(f"top_k_experts must be >= 1, got {new_top_k}")
+    patched_layers = 0
+    for layer_idx, layer in enumerate(hf_model.model.layers):
+        mlp = getattr(layer, "mlp", None)
+        if mlp is None:
+            continue
+        if getattr(mlp, "experts", None) is None:
+            continue
+        current_top_k = getattr(mlp, "top_k", None)
+        num_experts = len(mlp.experts)
+        if new_top_k > num_experts:
+            raise ValueError(f"Layer {layer_idx}: new_top_k={new_top_k} exceeds num_experts={num_experts}.")
+        if current_top_k is not None and new_top_k >= current_top_k:
+            logger.warning(f"[apply_top_k_override] Layer {layer_idx}: new_top_k={new_top_k} >= current top_k={current_top_k}. Skipping.")
+            continue
+        mlp.top_k = new_top_k
+        patched_layers += 1
+    if hasattr(hf_model.config, "num_experts_per_tok"):
+        hf_model.config.num_experts_per_tok = new_top_k
+    logger.info(f"[apply_top_k_override] Set top_k={new_top_k} on {patched_layers} MoE layers")
+    return hf_model
+
+
 def apply_qwen3_moe_pruning(hf_model, merge_experts=None, remove_layers=None, skip_moe_layers=None, top_k_experts=None):
-    from QEfficient.base.modeling_qeff import (
-        apply_expert_merge,
-        apply_layer_removal,
-        apply_moe_skip,
-        apply_top_k_override,
-    )
     if merge_experts:
         apply_expert_merge(hf_model, merge_experts)
     if remove_layers:
